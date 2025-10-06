@@ -1,0 +1,27 @@
+FROM apache/airflow:2.9.3-python3.11
+
+# Install postgres client for pg_isready/psql used in ACI startup commands
+USER root
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive \
+    apt-get install -y --no-install-recommends postgresql-client \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install any Python dependencies used by the DAGs and ETL code.  The base
+# Airflow image already contains Airflow and its dependencies, but the
+# custom DAGs in this repository rely on additional libraries (pandas,
+# numpy, yfinance, etc.) defined in requirements.txt.  Installing them
+# here ensures that the webserver, scheduler and initialization jobs
+# have everything they need at runtime.
+USER airflow
+COPY requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir \
+  --constraint https://raw.githubusercontent.com/apache/airflow/constraints-2.9.3/constraints-3.11.txt \
+  -r /tmp/requirements.txt
+
+# Copy DAGs and application code into the image.  When running in
+# Azure Container Instances you cannot mount your local filesystem, so
+# embedding the code directly into the container image allows Airflow
+# to load the DAGs and the ETL tasks.  The ETL Python package is
+# copied into `/opt/app` and the DAGs live under `/opt/airflow/dags`.
+COPY dags /opt/airflow/dags
+COPY app /opt/app

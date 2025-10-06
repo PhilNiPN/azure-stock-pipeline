@@ -1,0 +1,403 @@
+apiVersion: 2021-03-01
+location: ${AZURE_LOCATION}
+name: stock-pipeline-group
+properties:
+  osType: Linux
+  imageRegistryCredentials:
+    - server: ${ACR_LOGIN_SERVER}
+      username: ${ACR_USERNAME}
+      password: ${ACR_PASSWORD}
+  ipAddress:
+    type: Public
+    dnsNameLabel: ${DNS_NAME_LABEL}
+    ports:
+      # Expose the Airflow webserver and Streamlit dashboard ports to the public
+      # PostgreSQL is not exposed externally by default. 
+      - protocol: tcp
+        port: 8080  # Airflow webserver
+      - protocol: tcp
+        port: 8501  # Streamlit dashboard
+  containers:
+    # PostgreSQL database container.  
+    - name: db
+      properties:
+        image: postgres:17.5
+        resources:
+          requests:
+            cpu: 0.5
+            memoryInGb: 2
+        environmentVariables:
+          - name: POSTGRES_USER
+            value: ${POSTGRES_USER}
+          - name: POSTGRES_PASSWORD
+            value: ${POSTGRES_PASSWORD}
+          - name: POSTGRES_DB
+            value: ${POSTGRES_DB}
+        ports:
+          - port: 5432
+        volumeMounts:
+          - name: postgres-data
+            mountPath: /var/lib/postgresql/data
+    # SQL initialization container
+    - name: sql-init
+      properties:
+        image: postgres:17.5
+        command:
+          - bash
+          - -c
+          - |
+            # Wait for database to be ready
+            until pg_isready -h localhost -p 5432 -U ${POSTGRES_USER}; do
+              echo "Waiting for database..."
+              sleep 2
+            done
+            
+            # Create price_metrics table
+            psql -h localhost -U ${POSTGRES_USER} -d ${POSTGRES_DB} -c "
+            CREATE TABLE IF NOT EXISTS price_metrics (
+                date        DATE        NOT NULL,
+                ticker      VARCHAR(16) NOT NULL,
+                open        NUMERIC(18,6),
+                high        NUMERIC(18,6),
+                low         NUMERIC(18,6),
+                close       NUMERIC(18,6),
+                adj_close   NUMERIC(18,6),
+                volume      BIGINT,
+                return      NUMERIC(18,10),
+                volatility  NUMERIC(18,10),
+                ema_9       NUMERIC(18,6),
+                ema_20      NUMERIC(18,6),
+                ema_50      NUMERIC(18,6),
+                macd        NUMERIC(18,10),
+                macd_signal NUMERIC(18,10),
+                macd_histogram NUMERIC(18,10),
+                bb_middle   NUMERIC(18,6),
+                bb_upper    NUMERIC(18,6),
+                bb_lower    NUMERIC(18,6),
+                bb_width    NUMERIC(18,10),
+                bb_position NUMERIC(18,10),
+                rsi         NUMERIC(18,6),
+                PRIMARY KEY (ticker, date)
+            );
+            CREATE INDEX IF NOT EXISTS idx_price_metrics_ticker_date ON price_metrics (ticker, date);
+            CREATE INDEX IF NOT EXISTS idx_price_metrics_date ON price_metrics (date);
+            "
+            
+            # Create Airflow database and user
+            echo "Creating Airflow database and user..."
+            psql -h localhost -U ${POSTGRES_USER} -d postgres -c "CREATE ROLE airflow WITH LOGIN PASSWORD 'airflowpass';" || echo "Role may already exist"
+            psql -h localhost -U ${POSTGRES_USER} -d postgres -c "CREATE DATABASE airflow;" || echo "Database may already exist"
+            psql -h localhost -U ${POSTGRES_USER} -d postgres -c "GRANT ALL PRIVILEGES ON DATABASE airflow TO airflow;" || echo "Privileges may already be granted"
+            psql -h localhost -U ${POSTGRES_USER} -d postgres -c "ALTER DATABASE airflow OWNER TO airflow;" || echo "Owner may already be set"
+            echo "Database setup complete"
+        environmentVariables:
+          - name: POSTGRES_USER
+            value: ${POSTGRES_USER}
+          - name: POSTGRES_PASSWORD
+            value: ${POSTGRES_PASSWORD}
+          - name: POSTGRES_DB
+            value: ${POSTGRES_DB}
+          - name: PGPASSWORD
+            value: ${POSTGRES_PASSWORD}
+        resources:
+          requests:
+            cpu: 0.1
+            memoryInGb: 0.1
+    # Pipeline data initialization container
+    - name: pipeline-data-init
+      properties:
+        image: alpine:3.19
+        command:
+          - sh
+          - -c
+          - |
+            echo "Starting pipeline data initialization..."
+            mkdir -p /tmp/pipeline_data
+            chmod 777 /tmp/pipeline_data
+            echo "Pipeline data directory created successfully"
+            echo "Waiting for other containers to start..."
+            sleep 300
+        resources:
+          requests:
+            cpu: 0.1
+            memoryInGb: 0.1
+        volumeMounts:
+          - name: pipeline-data
+            mountPath: /tmp/pipeline_data
+    # Airflow database initialiser.  This container runs once on start to
+    # initialise the Airflow metadata database and create an admin user.
+    - name: airflow-init
+      properties:
+        image: ${ACR_LOGIN_SERVER}/stock-pipeline-airflow:latest
+        resources:
+          requests:
+            cpu: 0.25
+            memoryInGb: 1
+        command:
+          - /bin/bash
+          - -c
+          - |
+            set -e
+            # Wait for database to be ready
+            until pg_isready -h localhost -p 5432 -U ${AIRFLOW_USER}; do
+              echo "Waiting for database..."
+              sleep 2
+            done
+            # Perform the Airflow DB migration and create the initial admin user
+            airflow db migrate && \
+            airflow users create \
+              --username "$AIRFLOW_ADMIN_USERNAME" \
+              --password "$AIRFLOW_ADMIN_PASSWORD" \
+              --firstname "Admin" \
+              --lastname "User" \
+              --role "Admin" \
+              --email "$AIRFLOW_ADMIN_EMAIL"
+            # Signal completion to other containers
+            touch /tmp/pipeline_data/airflow-init.done
+        environmentVariables:
+          - name: AIRFLOW__CORE__EXECUTOR
+            value: LocalExecutor
+          - name: AIRFLOW__DATABASE__SQL_ALCHEMY_CONN
+            value: postgresql+psycopg2://${AIRFLOW_USER}:${AIRFLOW_PASSWORD}@localhost:5432/${AIRFLOW_DB}
+          - name: AIRFLOW__WEBSERVER__SECRET_KEY
+            value: ${AIRFLOW_SECRET_KEY}
+          - name: AIRFLOW__CORE__FERNET_KEY
+            value: ${AIRFLOW_FERNET_KEY}
+          - name: PGPASSWORD
+            value: ${AIRFLOW_PASSWORD}
+          - name: AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION
+            value: "False"
+          - name: DB_HOST
+            value: localhost
+          - name: DB_PORT
+            value: "5432"
+          - name: DB_NAME
+            value: ${POSTGRES_DB}
+          - name: DB_USER
+            value: ${POSTGRES_USER}
+          - name: DB_PASSWORD
+            value: ${POSTGRES_PASSWORD}
+          - name: AIRFLOW_ADMIN_USERNAME
+            value: ${AIRFLOW_ADMIN_USERNAME}
+          - name: AIRFLOW_ADMIN_PASSWORD
+            value: ${AIRFLOW_ADMIN_PASSWORD}
+          - name: AIRFLOW_ADMIN_EMAIL
+            value: ${AIRFLOW_ADMIN_EMAIL}
+        volumeMounts:
+          - name: pipeline-data
+            mountPath: /tmp/pipeline_data
+    # Airflow webserver container
+    - name: airflow-webserver
+      properties:
+        image: ${ACR_LOGIN_SERVER}/stock-pipeline-airflow:latest
+        command:
+          - bash
+          - -c
+          - |
+            # Wait for database to be ready
+            until pg_isready -h localhost -p 5432 -U ${AIRFLOW_USER}; do
+              echo "Waiting for database..."
+              sleep 2
+            done
+            # Wait for airflow-init to complete
+            until [ -f /tmp/pipeline_data/airflow-init.done ]; do
+              echo "Waiting for airflow-init to complete..."
+              sleep 2
+            done
+            exec airflow webserver
+        environmentVariables:
+          - name: AIRFLOW__CORE__EXECUTOR
+            value: LocalExecutor
+          - name: AIRFLOW__CORE__LOAD_EXAMPLES
+            value: "False"
+          - name: AIRFLOW__CORE__HOSTNAME_CALLABLE
+            value: socket.gethostname
+          - name: AIRFLOW__LOGGING__REMOTE_LOGGING
+            value: "False"
+          - name: AIRFLOW__LOGGING__REMOTE_BASE_LOG_FOLDER
+            value: ""
+          - name: AIRFLOW__LOGGING__REMOTE_LOG_CONN_ID
+            value: ""
+          - name: AIRFLOW__LOGGING__WORKER_LOG_SERVER_PORT
+            value: "0"
+          - name: AIRFLOW__LOGGING__BASE_LOG_FOLDER
+            value: /opt/airflow/logs
+          - name: AIRFLOW__DATABASE__SQL_ALCHEMY_CONN
+            value: postgresql+psycopg2://${AIRFLOW_USER}:${AIRFLOW_PASSWORD}@localhost:5432/${AIRFLOW_DB}
+          - name: AIRFLOW__WEBSERVER__SECRET_KEY
+            value: ${AIRFLOW_SECRET_KEY}
+          - name: AIRFLOW__CORE__FERNET_KEY
+            value: ${AIRFLOW_FERNET_KEY}
+          - name: PGPASSWORD
+            value: ${AIRFLOW_PASSWORD}
+          - name: AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION
+            value: "False"
+          - name: DB_HOST
+            value: localhost
+          - name: DB_PORT
+            value: "5432"
+          - name: DB_NAME
+            value: ${POSTGRES_DB}
+          - name: DB_USER
+            value: ${POSTGRES_USER}
+          - name: DB_PASSWORD
+            value: ${POSTGRES_PASSWORD}
+        ports:
+          - port: 8080
+        resources:
+          requests:
+            cpu: 0.5
+            memoryInGb: 1
+        volumeMounts:
+          - name: pipeline-data
+            mountPath: /tmp/pipeline_data
+          - name: airflow-logs
+            mountPath: /opt/airflow/logs
+    # Airflow scheduler container
+    - name: airflow-scheduler
+      properties:
+        image: ${ACR_LOGIN_SERVER}/stock-pipeline-airflow:latest
+        command:
+          - bash
+          - -c
+          - |
+            # Wait for database to be ready
+            until pg_isready -h localhost -p 5432 -U ${AIRFLOW_USER}; do
+              echo "Waiting for database..."
+              sleep 2
+            done
+            # Wait for airflow-init to complete
+            until [ -f /tmp/pipeline_data/airflow-init.done ]; do
+              echo "Waiting for airflow-init to complete..."
+              sleep 2
+            done
+            exec airflow scheduler
+        environmentVariables:
+          - name: AIRFLOW__CORE__EXECUTOR
+            value: LocalExecutor
+          - name: AIRFLOW__CORE__LOAD_EXAMPLES
+            value: "False"
+          - name: AIRFLOW__CORE__HOSTNAME_CALLABLE
+            value: socket.gethostname
+          - name: AIRFLOW__CORE__PARALLELISM
+            value: "2"
+          - name: AIRFLOW__CORE__MAX_ACTIVE_RUNS_PER_DAG
+            value: "1"
+          - name: AIRFLOW__SCHEDULER__MAX_TIS_PER_QUERY
+            value: "4"
+          - name: AIRFLOW__SCHEDULER__SCHEDULER_HEARTBEAT_SEC
+            value: "5"
+          - name: AIRFLOW__LOGGING__REMOTE_LOGGING
+            value: "False"
+          - name: AIRFLOW__LOGGING__REMOTE_BASE_LOG_FOLDER
+            value: ""
+          - name: AIRFLOW__LOGGING__REMOTE_LOG_CONN_ID
+            value: ""
+          - name: AIRFLOW__LOGGING__WORKER_LOG_SERVER_PORT
+            value: "0"
+          - name: AIRFLOW__LOGGING__BASE_LOG_FOLDER
+            value: /opt/airflow/logs
+          - name: AIRFLOW__DATABASE__SQL_ALCHEMY_CONN
+            value: postgresql+psycopg2://${AIRFLOW_USER}:${AIRFLOW_PASSWORD}@localhost:5432/${AIRFLOW_DB}
+          - name: AIRFLOW__WEBSERVER__SECRET_KEY
+            value: ${AIRFLOW_SECRET_KEY}
+          - name: AIRFLOW__CORE__FERNET_KEY
+            value: ${AIRFLOW_FERNET_KEY}
+          - name: PGPASSWORD
+            value: ${AIRFLOW_PASSWORD}
+          - name: AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION
+            value: "False"
+          - name: DB_HOST
+            value: localhost
+          - name: DB_PORT
+            value: "5432"
+          - name: DB_NAME
+            value: ${POSTGRES_DB}
+          - name: DB_USER
+            value: ${POSTGRES_USER}
+          - name: DB_PASSWORD
+            value: ${POSTGRES_PASSWORD}
+        resources:
+          requests:
+            cpu: 0.5
+            memoryInGb: 2
+        volumeMounts:
+          - name: pipeline-data
+            mountPath: /tmp/pipeline_data
+          - name: airflow-logs
+            mountPath: /opt/airflow/logs
+    # ETL container.  This container runs your custom data pipeline code.
+    - name: etl
+      properties:
+        image: ${ACR_LOGIN_SERVER}/stock-pipeline-etl:latest
+        command:
+          - bash
+          - -c
+          - |
+            # Wait for database to be ready
+            until pg_isready -h localhost -p 5432 -U ${POSTGRES_USER}; do
+              echo "Waiting for database..."
+              sleep 2
+            done
+            # Keep the container alive so that you can exec into it and run
+            # the ETL job on demand.  To run the ETL you can execute
+            #   az container exec --resource-group ${RG} --name stock-pipeline-group --container-name etl --exec-command "python run_pipeline.py"
+            echo 'ETL container ready. Use az container exec to run run_pipeline.py' && tail -f /dev/null
+        environmentVariables:
+          - name: TICKERS
+            value: ${TICKERS}
+          - name: START_DATE
+            value: "${START_DATE}"
+          - name: END_DATE
+            value: "${END_DATE}"
+          - name: INTERVAL
+            value: ${INTERVAL}
+          - name: TABLE_NAME
+            value: price_metrics
+          - name: DB_URL
+            value: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@localhost:5432/${POSTGRES_DB}
+          - name: PGPASSWORD
+            value: ${POSTGRES_PASSWORD}
+        resources:
+          requests:
+            cpu: 1
+            memoryInGb: 1
+    # Streamlit dashboard. It binds to port 8501 inside the container.
+    - name: frontend
+      properties:
+        image: ${ACR_LOGIN_SERVER}/stock-pipeline-frontend:latest
+        command:
+          - bash
+          - -c
+          - |
+            # Wait for database to be ready
+            until pg_isready -h localhost -p 5432 -U ${POSTGRES_USER}; do
+              echo "Waiting for database..."
+              sleep 2
+            done
+            # Start Streamlit
+            streamlit run /opt/frontend/app.py --server.address=0.0.0.0 --server.port=8501
+        environmentVariables:
+          - name: STREAMLIT_SERVER_ADDRESS
+            value: "0.0.0.0"
+          - name: STREAMLIT_SERVER_PORT
+            value: "8501"
+          - name: DB_HOST
+            value: localhost
+          - name: DB_URL
+            value: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@localhost:5432/${POSTGRES_DB}
+          - name: PGPASSWORD
+            value: ${POSTGRES_PASSWORD}
+        ports:
+          - port: 8501
+        resources:
+          requests:
+            cpu: 0.25
+            memoryInGb: 0.5
+  volumes:
+    - name: postgres-data
+      emptyDir: {}
+    - name: pipeline-data
+      emptyDir: {}
+    - name: airflow-logs
+      emptyDir: {}
