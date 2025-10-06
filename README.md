@@ -1,6 +1,6 @@
-# Azure Stock Data Pipeline – Portfolio Project
+# Azure Stock Data Pipeline
 
-## Executive Summary
+## Summary
 
 This project is a **production-minded demo** deployed on Azure: a containerized ETL pipeline that fetches daily stock market data, calculates technical indicators (MACD, RSI, Bollinger Bands), and visualizes results through an interactive dashboard. It showcases cloud deployment fluency, automated orchestration with Apache Airflow, and cost-aware architecture decisions suitable for real-world data teams. The entire stack—database, scheduler, web UI, and frontend—runs on Azure Container Instances with a **one-command redeploy (after initial setup)** and indicative, region-dependent costs (often under ~$2/day when running 24/7; ~$0.01/day when stopped). Residual ACR and storage charges may apply even when stopped. You can verify the working system in **3 steps** (see [Quick Start](#quick-start)) or review live screenshots below.
 
